@@ -1,4 +1,4 @@
-# substack-pangram-analysis
+# substack-pangram-methodology
 
 How much of what is published on Substack is written by AI, measured with
 **Substack's own AI detector**: the Pangram integration behind the reader's

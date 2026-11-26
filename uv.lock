@@ -253,7 +253,7 @@ wheels = [
 ]
 
 [[package]]
-name = "substack-pangram-analysis"
+name = "substack-pangram-methodology"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

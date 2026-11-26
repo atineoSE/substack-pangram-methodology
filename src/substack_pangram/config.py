@@ -42,7 +42,7 @@ DEFAULT_RANDOM_IDS = 12_000
 # day's median ID; measured in 2026 as covering ~95% of posts.
 DEFAULT_DRAFT_LAG_IDS = 4_160_000
 
-USER_AGENT = "Mozilla/5.0 (compatible; substack-pangram-analysis/0.1)"
+USER_AGENT = "Mozilla/5.0 (compatible; substack-pangram-methodology/0.1)"
 TIMEOUT_SECONDS = 30
 
 
