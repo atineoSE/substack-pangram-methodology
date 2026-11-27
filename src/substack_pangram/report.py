@@ -5,10 +5,12 @@ Definitions:
 * **Eligible**: ``scored``, ``disabled`` or ``paid`` -- a real post in the period
   that the detector could have scored. Every other outcome is excluded, not missing.
 * **AI share** of a scored post: ``fraction_ai + fraction_ai_assisted``.
-* A random-frame post counts only once ``date`` places it inside the period.
-* The random frame stands for **the rest of Substack**: a random post from a
-  ranked publication is set aside (``--include-ranked`` keeps it), so the two
-  frames do not overlap and compare the ranked part with everything else.
+* Three samples: **bestsellers**, **most-subscribed** (a publication on both
+  lists counts in both) and **random** posts.
+* A random post counts only once ``date`` places it inside the period.
+* Random posts stand for **the rest of Substack**: one from a publication in
+  any walked ranking is set aside (``--include-ranked`` keeps it), so the random
+  sample does not overlap the lists and compares them with everything else.
 
 Every interval is a 95% interval **clustered by publication**: AI use is close
 to constant within a publication, so a publication's posts are not independent
@@ -16,9 +18,9 @@ draws. It is the linearised (sandwich) variance of a ratio estimator over
 publications, with the ``C / (C - 1)`` small-sample factor.
 
 ``--weight post`` (the default) counts each post once: with a ``--share``
-sample that describes ranked writing as a whole. ``--weight publication``
-gives each publication the same total weight: it describes the typical
-ranked publication, however often it posts.
+sample that describes a list's writing as a whole. ``--weight publication``
+gives each publication the same total weight: it describes the list's typical
+publication, however often it posts.
 """
 
 from collections import Counter, defaultdict
@@ -29,11 +31,13 @@ from typing import Any
 
 from substack_pangram import store
 from substack_pangram.config import DataDir, Period
+from substack_pangram.rankings import LISTS, ranked_ids
 
 ELIGIBLE = ("scored", "disabled", "paid")
 EXCLUDED = ("dead", "unsupported_media", "pre_cutoff", "too_short", "error")
-FRAMES = ("ranked", "random")
-RANK_BANDS = ((0, 10), (10, 25), (25, 50), (50, 100), (100, 200), (200, 300), (300, 400), (400, 500))
+FRAMES = (*LISTS, "random")
+LABELS = {"bestsellers": "Bestsellers", "most_subscribed": "Most-subscribed", "random": "Random"}
+RANK_BANDS = ((0, 10), (10, 25), (25, 50), (50, 100))
 LENGTH_BANDS: tuple[tuple[int, int | None], ...] = ((0, 300), (300, 1000), (1000, 3000), (3000, 6000), (6000, None))
 MIN_GROUP_POSTS = 100
 
@@ -45,17 +49,16 @@ class Post:
     outcome: str
     ai: float | None
     cluster: int | str
-    category: str | None
-    rank: int | None
+    lists: dict[str, dict[str, Any]]  # list name -> {"category", "rank"}
     language: str | None
     wordcount: int | None
-    inside: bool | None  # random frame: dated inside the period; ranked frame: always True
-    # Set aside from the random frame: its publication is ranked (unless --include-ranked).
+    inside: bool | None  # random posts: dated inside the period; listed posts: always True
+    # Set aside from the random sample: its publication is ranked (unless --include-ranked).
     ranked_publication: bool = False
 
 
 def load_posts(data: DataDir, period: Period, include_ranked: bool = False) -> list[Post]:
-    ranked_ids = set() if include_ranked else {row["publication_id"] for row in store.read(data.publications_file)}
+    ranked = set() if include_ranked else ranked_ids(data)
     worklist = {e["post_id"]: e for e in store.read(data.worklist_file)}
     dates = store.latest_by_post(store.read(data.dates_file))
     posts = []
@@ -67,19 +70,19 @@ def load_posts(data: DataDir, period: Period, include_ranked: bool = False) -> l
             ai = row["fraction_ai"] + row["fraction_ai_assisted"]
         publication = row.get("publication_id") or entry.get("publication_id") or dated.get("publication_id")
         language = row.get("publication_language") or entry.get("language")
+        frames = tuple(row["frames"])
         posts.append(
             Post(
                 post_id=post_id,
-                frames=tuple(row["frames"]),
+                frames=frames,
                 outcome=row["outcome"],
                 ai=ai,
                 cluster=int(publication) if publication is not None else f"post-{post_id}",
-                category=entry.get("category"),
-                rank=entry.get("rank"),
+                lists=entry.get("lists") or {},
                 language=language.split("-")[0].lower() if isinstance(language, str) else None,
                 wordcount=entry.get("wordcount") or dated.get("wordcount"),
-                inside=True if "ranked" in row["frames"] else period.contains(dated.get("post_date")),
-                ranked_publication=publication is not None and int(publication) in ranked_ids,
+                inside=True if set(frames) & set(LISTS) else period.contains(dated.get("post_date")),
+                ranked_publication=publication is not None and int(publication) in ranked,
             )
         )
     return posts
@@ -88,7 +91,7 @@ def load_posts(data: DataDir, period: Period, include_ranked: bool = False) -> l
 def counts_toward(post: Post, frame: str) -> bool:
     if frame not in post.frames:
         return False
-    return frame == "ranked" or (post.inside is True and not post.ranked_publication)
+    return frame != "random" or (post.inside is True and not post.ranked_publication)
 
 
 Weigher = Callable[[list[Post]], list[float]]
@@ -130,8 +133,12 @@ def scored(posts: list[Post], frame: str) -> list[Post]:
     return [p for p in posts if counts_toward(p, frame) and p.ai is not None]
 
 
+def _header(frames: tuple[str, ...] = FRAMES) -> list[str]:
+    return ["| | " + " | ".join(LABELS[f] for f in frames) + " |", "|---|" + "---:|" * len(frames)]
+
+
 def _sample_section(posts: list[Post]) -> str:
-    rows = ["## The sample", "", "| | Ranked | Random |", "|---|---:|---:|"]
+    rows = ["## The sample", "", *_header()]
     rows.append("| Scanned | " + " | ".join(f"{sum(f in p.frames for p in posts):,}" for f in FRAMES) + " |")
     for outcome in EXCLUDED:
         rows.append(
@@ -143,20 +150,20 @@ def _sample_section(posts: list[Post]) -> str:
     where = Counter("inside" if p.inside else ("undated" if p.inside is None else "outside") for p in live)
     rows += [
         "",
-        f"Random frame: of {len(live):,} posts that exist, {where['inside']:,} are inside the period, "
+        f"Random posts: of {len(live):,} that exist, {where['inside']:,} are inside the period, "
         f"{where['outside']:,} outside it and {where['undated']:,} undated. Only those inside count below.",
     ]
     set_aside = sum(1 for p in live if p.inside and p.ranked_publication)
     if set_aside:
         rows.append(
-            f"{set_aside:,} of those inside are from ranked publications and are set aside, so the random frame "
+            f"{set_aside:,} of those inside are from ranked publications and are set aside, so the random sample "
             "stands for the rest of Substack (`--include-ranked` keeps them)."
         )
     return "\n".join(rows)
 
 
 def _eligibility_section(posts: list[Post], weigh: Weigher) -> str:
-    rows = ["## What could be measured (share of eligible posts)", "", "| | Ranked | Random |", "|---|---:|---:|"]
+    rows = ["## What could be measured (share of eligible posts)", "", *_header()]
     eligible = {f: [p for p in posts if counts_toward(p, f) and p.outcome in ELIGIBLE] for f in FRAMES}
     rows.append("| Eligible posts | " + " | ".join(f"{len(eligible[f]):,}" for f in FRAMES) + " |")
     for outcome, label in (("scored", "Scored"), ("disabled", "Detection disabled"), ("paid", "Paywalled")):
@@ -166,7 +173,7 @@ def _eligibility_section(posts: list[Post], weigh: Weigher) -> str:
 
 
 def _ai_section(posts: list[Post], weigh: Weigher) -> str:
-    rows = ["## How much AI (scored posts)", "", "| | Ranked | Random |", "|---|---:|---:|"]
+    rows = ["## How much AI (scored posts)", "", *_header()]
     groups = {f: scored(posts, f) for f in FRAMES}
     rows.append("| Scored posts | " + " | ".join(f"{len(groups[f]):,}" for f in FRAMES) + " |")
     rows.append("| Publications | " + " | ".join(f"{len({p.cluster for p in groups[f]}):,}" for f in FRAMES) + " |")
@@ -197,49 +204,53 @@ def _grouped_section(title: str, groups: dict[str, list[Post]], weigh: Weigher, 
     return "\n".join(rows)
 
 
-def _category_section(posts: list[Post], weigh: Weigher) -> str:
+def _category_section(posts: list[Post], weigh: Weigher, name: str) -> str:
     groups: dict[str, list[Post]] = defaultdict(list)
-    for post in scored(posts, "ranked"):
-        if post.category:
-            groups[post.category].append(post)
-    return _grouped_section("## By category (ranked frame)", groups, weigh)
+    for post in scored(posts, name):
+        groups[post.lists[name]["category"]].append(post)
+    return _grouped_section(f"## By category ({LABELS[name].lower()})", groups, weigh)
 
 
 def _rank_section(posts: list[Post], weigh: Weigher) -> str:
     groups: dict[str, list[Post]] = defaultdict(list)
-    labels = [f"{lo + 1}-{hi}" for lo, hi in RANK_BANDS]
-    for post in scored(posts, "ranked"):
-        for (lo, hi), label in zip(RANK_BANDS, labels, strict=True):
-            if post.rank is not None and lo <= post.rank < hi:
-                groups[label].append(post)
-    groups["Random sample"] = scored(posts, "random")
+    order = []
+    for name in LISTS:
+        for lo, hi in RANK_BANDS:
+            label = f"{LABELS[name]} {lo + 1}-{hi}"
+            order.append(label)
+            groups[label] = [p for p in scored(posts, name) if lo <= p.lists[name]["rank"] < hi]
+    groups["Random"] = scored(posts, "random")
     return _grouped_section(
-        "## By rank in category (ranked frame; random for reference)", groups, weigh, [*labels, "Random sample"]
+        "## By rank in the category's list (random for reference)", groups, weigh, [*order, "Random"]
     )
 
 
-def _language_section(posts: list[Post], weigh: Weigher) -> str:
+def _language_section(posts: list[Post], weigh: Weigher, name: str) -> str:
     groups: dict[str, list[Post]] = defaultdict(list)
-    for post in scored(posts, "ranked"):
+    for post in scored(posts, name):
         groups[post.language or "unknown"].append(post)
-    return _grouped_section("## By the publication's declared language (ranked frame)", groups, weigh)
+    return _grouped_section(f"## By the publication's declared language ({LABELS[name].lower()})", groups, weigh)
 
 
 def _opt_out_section(posts: list[Post], weigh: Weigher) -> str:
-    eligible = [p for p in posts if counts_toward(p, "ranked") and p.outcome in ELIGIBLE and p.wordcount is not None]
     rows = [
-        "## Detection disabled, by length (ranked frame, eligible posts)",
+        "## Detection disabled, by length (eligible posts)",
         "",
-        "| Words | Eligible posts | Disabled |",
-        "|---|---:|---:|",
+        "| Words | " + " | ".join(f"{LABELS[n]} posts | {LABELS[n]} disabled" for n in LISTS) + " |",
+        "|---|" + "---:|" * (2 * len(LISTS)),
     ]
+    eligible = {
+        n: [p for p in posts if counts_toward(p, n) and p.outcome in ELIGIBLE and p.wordcount is not None]
+        for n in LISTS
+    }
     for lo, hi in LENGTH_BANDS:
-        band = [p for p in eligible if p.wordcount >= lo and (hi is None or p.wordcount < hi)]  # type: ignore[operator]
-        if band:
-            label = f"{lo:,}-{hi - 1:,}" if hi is not None else f"{lo:,}+"
-            rows.append(
-                f"| {label} | {len(band):,} | {fmt(estimate(band, lambda p: float(p.outcome == 'disabled'), weigh))} |"
-            )
+        label = f"{lo:,}-{hi - 1:,}" if hi is not None else f"{lo:,}+"
+        cells = []
+        for n in LISTS:
+            band = [p for p in eligible[n] if p.wordcount >= lo and (hi is None or p.wordcount < hi)]  # type: ignore[operator]
+            est = fmt(estimate(band, lambda p: float(p.outcome == "disabled"), weigh)) if band else "-"
+            cells += [f"{len(band):,}", est]
+        rows.append(f"| {label} | " + " | ".join(cells) + " |")
     return "\n".join(rows)
 
 
@@ -258,9 +269,9 @@ def render(data: DataDir, weight: str = "post", include_ranked: bool = False) ->
         _sample_section(posts),
         _eligibility_section(posts, weigh),
         _ai_section(posts, weigh),
-        _category_section(posts, weigh),
+        *(_category_section(posts, weigh, n) for n in LISTS),
         _rank_section(posts, weigh),
-        _language_section(posts, weigh),
+        *(_language_section(posts, weigh, n) for n in LISTS),
         _opt_out_section(posts, weigh),
     ]
     return "\n\n".join(sections) + "\n"

@@ -9,8 +9,12 @@ from pathlib import Path
 # Earlier posts answer "Not eligible for AI detection".
 PANGRAM_START = "2026-07-21T15:30:00+00:00"
 
-# How deep each category ranking is walked.
+# How deep each category ranking is walked: the most-subscribed list is drawn from
+# every publication in a category's /all and /paid rankings to this depth.
 RANKING_DEPTH = 500
+
+# How many publications each category contributes to each list.
+LIST_SIZE = 100
 
 # The detector answers "Not enough text" below this many words.
 MIN_WORDCOUNT = 100
@@ -30,7 +34,7 @@ RANKING_DELAY_SECONDS = 1.0
 # The archive endpoint's largest accepted page.
 ARCHIVE_PAGE_SIZE = 25
 
-# Default share of each ranked publication's eligible posts to sample.
+# Default share of each listed publication's eligible posts to sample.
 DEFAULT_SHARE = 0.8
 
 # Default number of post IDs the random frame draws.
@@ -80,6 +84,14 @@ class DataDir:
     @property
     def period_file(self) -> Path:
         return self.root / "period.json"
+
+    @property
+    def rankings_file(self) -> Path:
+        return self.root / "rankings.jsonl"
+
+    @property
+    def lists_file(self) -> Path:
+        return self.root / "lists.jsonl"
 
     @property
     def publications_file(self) -> Path:

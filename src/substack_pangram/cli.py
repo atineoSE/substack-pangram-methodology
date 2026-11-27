@@ -13,9 +13,17 @@ import logging
 from pathlib import Path
 
 from substack_pangram.census import print_summary, run_census
-from substack_pangram.config import DEFAULT_RANDOM_IDS, DEFAULT_SHARE, PANGRAM_START, RANKING_DEPTH, DataDir, Period
+from substack_pangram.config import (
+    DEFAULT_RANDOM_IDS,
+    DEFAULT_SHARE,
+    LIST_SIZE,
+    PANGRAM_START,
+    RANKING_DEPTH,
+    DataDir,
+    Period,
+)
 from substack_pangram.date import run_dating
-from substack_pangram.rankings import walk_rankings
+from substack_pangram.rankings import walk_rankings, write_lists
 from substack_pangram.report import render
 from substack_pangram.sample import build_worklist
 from substack_pangram.scan import run_scan
@@ -27,16 +35,19 @@ def main() -> None:
     parser.add_argument("-v", "--verbose", action="store_true")
     sub = parser.add_subparsers(dest="step", required=True)
 
-    p = sub.add_parser("rankings", help="Walk the free category rankings")
+    p = sub.add_parser("rankings", help="Walk the category rankings and build the two lists")
     p.add_argument("--depth", type=int, default=RANKING_DEPTH)
+    p.add_argument("--size", type=int, default=LIST_SIZE, help=f"Publications per category per list ({LIST_SIZE})")
+    p = sub.add_parser("lists", help="Rebuild the two lists from data/rankings.jsonl (no requests)")
+    p.add_argument("--size", type=int, default=LIST_SIZE)
 
-    p = sub.add_parser("census", help="List every ranked publication's posts in the period (resumable)")
+    p = sub.add_parser("census", help="List every listed publication's posts in the period (resumable)")
     p.add_argument("--start", help=f"Period start, ISO-8601 (default: {PANGRAM_START})")
     p.add_argument("--end", help="Period end, ISO-8601, exclusive. Required on the first run; later runs reuse it")
     p.add_argument("--limit", type=int, help="List at most this many publications (trial run)")
     sub.add_parser("census-summary", help="Print how complete the census is")
 
-    p = sub.add_parser("sample", help="Draw the ranked and random frames into the worklist")
+    p = sub.add_parser("sample", help="Draw the lists' posts and random posts into the worklist")
     group = p.add_mutually_exclusive_group()
     group.add_argument("--share", type=float, help=f"Share of each publication's posts (default: {DEFAULT_SHARE})")
     group.add_argument("--per-publication", type=int, help="At most this many posts per publication instead")
@@ -49,7 +60,7 @@ def main() -> None:
     p.add_argument("--raw", action="store_true", help="Also keep each raw response under data/raw/")
     p.add_argument("--retry-errors", action="store_true", help="Ask again about requests that never got an answer")
 
-    p = sub.add_parser("date", help="Date the random frame's posts (after scan)")
+    p = sub.add_parser("date", help="Date the random posts (after scan)")
     p.add_argument("--limit", type=int)
 
     p = sub.add_parser("report", help="Print the result tables as Markdown")
@@ -57,7 +68,7 @@ def main() -> None:
     p.add_argument(
         "--include-ranked",
         action="store_true",
-        help="Keep random-frame posts from ranked publications (default: set aside, so random = the rest of Substack)",
+        help="Keep random posts from ranked publications (default: set aside, so random = the rest of Substack)",
     )
 
     args = parser.parse_args()
@@ -65,7 +76,9 @@ def main() -> None:
     data = DataDir(args.data)
 
     if args.step == "rankings":
-        walk_rankings(data, args.depth)
+        walk_rankings(data, args.depth, args.size)
+    elif args.step == "lists":
+        write_lists(data, args.size)
     elif args.step == "census":
         run_census(data, _census_period(data, args.start, args.end), args.limit)
     elif args.step == "census-summary":

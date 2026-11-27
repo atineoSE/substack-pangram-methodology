@@ -32,6 +32,11 @@ def data(tmp_path):
     return DataDir(tmp_path / "data")
 
 
+def _listed(pid, domain, lists=("bestsellers",)):
+    placed = {name: {"category": "News", "rank": pid} for name in lists}
+    return {"publication_id": pid, "name": f"P{pid}", "domain": domain, "language": "en", "lists": placed}
+
+
 def _post(id, date="2026-08-01T00:00:00Z", audience="everyone", wordcount=500, type="newsletter"):
     return {"id": id, "post_date": date, "audience": audience, "wordcount": wordcount, "type": type}
 
@@ -66,7 +71,7 @@ def test_a_category_walk_stops_at_the_400_that_ends_the_ranking(monkeypatch):
     }
     monkeypatch.setattr(http.requests, "get", lambda url, params=None, **k: pages[params["page"]])
 
-    rows = rankings.walk_category(1, "News")
+    rows = rankings.walk_category(1, "News", "paid")
 
     assert [r["rank"] for r in rows] == list(range(25))
     assert rows[0]["domain"] == "p0.substack.com"
@@ -76,7 +81,54 @@ def test_a_throttled_ranking_fails_loudly(monkeypatch):
     monkeypatch.setattr(http.requests, "get", lambda *a, **k: FakeResponse(429))
 
     with pytest.raises(rankings.RankingUnavailable):
-        rankings.walk_category(1, "News")
+        rankings.walk_category(1, "News", "all")
+
+
+def test_a_failed_page_is_not_taken_for_the_end_of_the_ranking(monkeypatch):
+    monkeypatch.setattr(http.requests, "get", lambda *a, **k: FakeResponse(503))
+
+    with pytest.raises(rankings.RankingUnavailable):
+        rankings.walk_category(1, "News", "all")
+
+
+@pytest.mark.parametrize(("label", "count"), [("738K+", 738_000), ("1.2M+", 1_200_000), ("35", 35), (None, None)])
+def test_subscriber_labels_parse_to_counts(label, count):
+    assert rankings.parse_count(label) == count
+
+
+def _ranked(variant, rank, pid, label):
+    return {
+        "category": "News",
+        "variant": variant,
+        "rank": rank,
+        "publication_id": pid,
+        "name": f"P{pid}",
+        "domain": f"p{pid}.com",
+        "language": "en",
+        "subscriber_label": label,
+    }
+
+
+def test_the_lists_are_the_paid_top_and_the_top_by_displayed_count():
+    walked = [
+        _ranked("paid", 0, 1, "5K+"),
+        _ranked("paid", 1, 2, None),
+        _ranked("paid", 2, 3, "90K+"),
+        _ranked("all", 0, 4, "90K+"),
+        _ranked("all", 1, 5, "200K+"),
+        _ranked("all", 2, 3, "90K+"),
+    ]
+
+    lists = rankings.build_lists(walked, size=2)
+
+    assert [r["publication_id"] for r in lists if r["list"] == "bestsellers"] == [1, 2]
+    # 5 has the most; 3 and 4 tie at 90K+, and 4 is higher in /all; 2 hides its count.
+    assert [r["publication_id"] for r in lists if r["list"] == "most_subscribed"] == [5, 4]
+    both = {p["publication_id"]: p["lists"] for p in rankings.listed_publications(rankings.build_lists(walked, 3))}
+    assert both[3] == {
+        "bestsellers": {"category": "News", "rank": 2},
+        "most_subscribed": {"category": "News", "rank": 2},
+    }
 
 
 # --- census -----------------------------------------------------------------
@@ -109,13 +161,7 @@ def test_a_failed_page_means_no_listing_at_all(monkeypatch):
 
 
 def test_census_keeps_period_posts_and_retries_unread_publications(data, monkeypatch):
-    store.write(
-        data.publications_file,
-        [
-            {"publication_id": 1, "name": "A", "domain": "a.com", "category": "News", "rank": 0, "language": "en"},
-            {"publication_id": 2, "name": "B", "domain": "b.com", "category": "News", "rank": 1, "language": "en"},
-        ],
-    )
+    store.write(data.publications_file, [_listed(1, "a.com"), _listed(2, "b.com")])
     listings = {"a.com": [_post(1), _post(2, "2026-07-01T00:00:00Z")], "b.com": None}
     monkeypatch.setattr(census, "list_archive", lambda domain, stop: listings[domain])
 
@@ -141,7 +187,7 @@ def test_eligibility_excludes_paid_short_and_media_posts():
 def test_a_share_rounds_up_per_publication():
     eligible = [(1, _post(i)) for i in range(10)] + [(2, _post(100 + i)) for i in range(3)]
 
-    chosen = sample.draw_ranked(eligible, random.Random(0), share=0.8)
+    chosen = sample.draw_listed(eligible, random.Random(0), share=0.8)
 
     by_publication = {pid: sum(1 for p, _ in chosen if p == pid) for pid in (1, 2)}
     assert by_publication == {1: 8, 2: 3}
@@ -150,7 +196,7 @@ def test_a_share_rounds_up_per_publication():
 def test_a_fixed_number_per_publication_never_pads():
     eligible = [(1, _post(i)) for i in range(10)] + [(2, _post(100))]
 
-    chosen = sample.draw_ranked(eligible, random.Random(0), per_publication=3)
+    chosen = sample.draw_listed(eligible, random.Random(0), per_publication=3)
 
     assert sorted(pid for pid, _ in chosen) == [1, 1, 1, 2]
 
@@ -158,8 +204,8 @@ def test_a_fixed_number_per_publication_never_pads():
 def test_the_draw_does_not_depend_on_census_order():
     eligible = [(1, _post(i)) for i in range(20)]
 
-    a = sample.draw_ranked(eligible, random.Random(7), share=0.5)
-    b = sample.draw_ranked(list(reversed(eligible)), random.Random(7), share=0.5)
+    a = sample.draw_listed(eligible, random.Random(7), share=0.5)
+    b = sample.draw_listed(list(reversed(eligible)), random.Random(7), share=0.5)
 
     assert [p["id"] for _, p in a] == [p["id"] for _, p in b]
 
@@ -176,10 +222,7 @@ def test_the_band_reaches_below_the_first_day_by_the_draft_lag():
 
 def test_worklist_merges_frames_on_post_id(data):
     data.write_period(PERIOD)
-    store.write(
-        data.publications_file,
-        [{"publication_id": 1, "name": "A", "domain": "a.com", "category": "News", "rank": 0, "language": "en"}],
-    )
+    store.write(data.publications_file, [_listed(1, "a.com", ("bestsellers", "most_subscribed"))])
     store.write(
         data.census_file, [{"publication_id": 1, "listed": 2, "reached_start": True, "posts": [_post(10), _post(11)]}]
     )
@@ -187,8 +230,8 @@ def test_worklist_merges_frames_on_post_id(data):
     worklist = sample.build_worklist(data, seed=1, share=1.0, per_publication=None, random_ids=2, band=(10, 11))
 
     assert sorted((e["post_id"], tuple(e["frames"])) for e in worklist) == [
-        (10, ("ranked", "random")),
-        (11, ("ranked", "random")),
+        (10, ("bestsellers", "most_subscribed", "random")),
+        (11, ("bestsellers", "most_subscribed", "random")),
     ]
     assert json.loads((data.root / "sample.json").read_text())["band"] == [10, 11]
 
@@ -213,7 +256,7 @@ def test_detection_responses_map_onto_outcomes(status, payload, outcome):
 
 
 def test_scan_resumes_and_retries_only_unanswered_errors(data, monkeypatch):
-    store.write(data.worklist_file, [{"post_id": i, "frames": ["ranked"]} for i in (1, 2)])
+    store.write(data.worklist_file, [{"post_id": i, "frames": ["bestsellers"]} for i in (1, 2)])
     answers = {1: FakeResponse(200, {"type": "disabled"}), 2: FakeResponse(503)}
     monkeypatch.setattr(http.requests, "get", lambda url, **k: answers[int(url.rsplit("-", 1)[1])])
 
@@ -242,10 +285,10 @@ def _scan_row(post_id, frames, ai, publication):
 
 def test_publication_weighting_counts_each_publication_once(data):
     data.write_period(PERIOD)
-    rows = [_scan_row(i, ["ranked"], 1.0, 1) for i in range(9)] + [_scan_row(9, ["ranked"], 0.0, 2)]
+    rows = [_scan_row(i, ["bestsellers"], 1.0, 1) for i in range(9)] + [_scan_row(9, ["bestsellers"], 0.0, 2)]
     store.write(data.scans_file, rows)
-    store.write(data.worklist_file, [{"post_id": r["post_id"], "frames": ["ranked"]} for r in rows])
-    posts = report.scored(report.load_posts(data, PERIOD), "ranked")
+    store.write(data.worklist_file, [{"post_id": r["post_id"], "frames": ["bestsellers"]} for r in rows])
+    posts = report.scored(report.load_posts(data, PERIOD), "bestsellers")
 
     assert report.estimate(posts, lambda p: p.ai, report.per_post)[0] == pytest.approx(90.0)
     assert report.estimate(posts, lambda p: p.ai, report.per_publication)[0] == pytest.approx(50.0)
@@ -273,19 +316,18 @@ def test_a_census_rerun_reuses_the_saved_period_and_refuses_a_different_one(data
         _census_period(data, None, "2026-12-01T00:00:00+00:00")
 
 
-def test_the_random_frame_sets_aside_ranked_publications_by_default(data):
+def test_random_posts_from_ranked_publications_are_set_aside_by_default(data):
     data.write_period(PERIOD)
-    store.write(
-        data.publications_file,
-        [{"publication_id": 1, "name": "A", "domain": "a.com", "category": "News", "rank": 0, "language": "en"}],
-    )
-    store.write(data.scans_file, [_scan_row(1, ["random"], 1.0, 1), _scan_row(2, ["random"], 0.0, 2)])
+    store.write(data.publications_file, [_listed(1, "a.com")])
+    store.write(data.rankings_file, [_ranked("all", 400, 2, None)])  # ranked, but on neither list
+    rows = [_scan_row(i, ["random"], 1.0, i) for i in (1, 2, 3)]
+    store.write(data.scans_file, rows)
     inside = "2026-08-01T00:00:00Z"
-    store.write(data.dates_file, [{"post_id": i, "http_status": 200, "post_date": inside} for i in (1, 2)])
+    store.write(data.dates_file, [{"post_id": i, "http_status": 200, "post_date": inside} for i in (1, 2, 3)])
 
     default = report.scored(report.load_posts(data, PERIOD), "random")
     everything = report.scored(report.load_posts(data, PERIOD, include_ranked=True), "random")
 
-    assert [p.post_id for p in default] == [2]
-    assert sorted(p.post_id for p in everything) == [1, 2]
+    assert [p.post_id for p in default] == [3]
+    assert sorted(p.post_id for p in everything) == [1, 2, 3]
     assert "set aside" in report.render(data)

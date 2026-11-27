@@ -1,37 +1,52 @@
-"""Step 1: walk Substack's free category rankings.
+"""Step 1: walk Substack's category rankings and build the two lists.
 
     GET https://substack.com/api/v1/categories
-    GET https://substack.com/api/v1/category/public/<category_id>/all?page=N   (25 per page)
+    GET https://substack.com/api/v1/category/public/<category_id>/paid?page=N   (25 per page)
+    GET https://substack.com/api/v1/category/public/<category_id>/all?page=N
 
-``/all`` returns the same ranking as ``/free``. It is *not* the ranking shown at
-substack.com/leaderboard/<slug>, which is the paid (bestseller) ranking, so the
-list will not match the website.
+``/paid`` is the bestseller ranking shown at substack.com/leaderboard/<slug>
+(same publications, same order). ``/all`` is the free ranking (the same list as
+``/free``); no web page shows it, but it holds many large publications that are
+not bestsellers.
 
-A 400 means the ranking has ended, which is how a shallow category finishes. A
-429 that outlasts its retries means nothing was learned, so the walk stops with
-an error instead of writing a truncated ranking that looks complete.
+Every publication in either ranking carries ``freeSubscriberCountOrderOfMagnitude``,
+the count its page displays ("Over N subscribers", free and paid together),
+unless it hides it. From the two rankings, per category:
+
+* **bestsellers**: the top ``LIST_SIZE`` of ``/paid``.
+* **most_subscribed**: the top ``LIST_SIZE`` by displayed count, over every
+  publication in ``/all`` or ``/paid``. Publications that hide their count are
+  left out. Ties (counts are rounded) go to the better ``/all`` position, then
+  the better ``/paid`` position, then the lower publication id.
+
+A 400 means a ranking has ended, which is how a shallow category finishes. Any
+other failure stops the walk with an error instead of writing a truncated
+ranking that looks complete.
 """
 
 import logging
+import re
 from typing import Any
 
 from substack_pangram import http, store
-from substack_pangram.config import RANKING_DELAY_SECONDS, RANKING_DEPTH, DataDir
+from substack_pangram.config import LIST_SIZE, RANKING_DELAY_SECONDS, RANKING_DEPTH, DataDir
 
 log = logging.getLogger(__name__)
 
 CATEGORIES_URL = "https://substack.com/api/v1/categories"
-CATEGORY_PAGE_URL = "https://substack.com/api/v1/category/public/{category_id}/all"
+CATEGORY_PAGE_URL = "https://substack.com/api/v1/category/public/{category_id}/{variant}"
+VARIANTS = ("paid", "all")
+LISTS = ("bestsellers", "most_subscribed")
 
 
 class RankingUnavailable(RuntimeError):
-    """The ranking endpoint stayed throttled past every retry."""
+    """A ranking endpoint failed past every retry."""
 
 
-def _get_json(url: str, params: dict[str, Any] | None = None) -> tuple[int | None, Any]:
+def _get_json(url: str, params: dict[str, Any] | None = None) -> tuple[int, Any]:
     response = http.get(url, params, delay=RANKING_DELAY_SECONDS, rate_limit_attempts=5, rate_limit_backoff=30.0)
     if response is None:
-        return None, None
+        raise RankingUnavailable(f"No answer from {url}. Re-run later.")
     if response.status_code == 429:
         raise RankingUnavailable(f"Still rate limited on {url}. Wait a few minutes and re-run.")
     try:
@@ -51,14 +66,25 @@ def domain_of(entry: dict[str, Any]) -> str | None:
     return None
 
 
-def walk_category(category_id: int, category: str, depth: int = RANKING_DEPTH) -> list[dict[str, Any]]:
-    """One category's ranking, rank 0 first, to ``depth`` or the end of the ranking."""
+def parse_count(label: Any) -> float | None:
+    """``"738K+"`` -> 738000.0; ``"35"`` -> 35.0; a hidden count (``None``) -> ``None``."""
+    if not isinstance(label, str):
+        return None
+    m = re.fullmatch(r"([\d.]+)([KM]?)\+?", label.replace(",", ""))
+    return float(m[1]) * {"": 1, "K": 1e3, "M": 1e6}[m[2]] if m else None
+
+
+def walk_category(category_id: int, category: str, variant: str, depth: int = RANKING_DEPTH) -> list[dict[str, Any]]:
+    """One category's ``variant`` ranking, rank 0 first, to ``depth`` or the end of the ranking."""
     rows: list[dict[str, Any]] = []
     rank = page = 0
     while rank < depth:
-        status, payload = _get_json(CATEGORY_PAGE_URL.format(category_id=category_id), {"page": page})
+        url = CATEGORY_PAGE_URL.format(category_id=category_id, variant=variant)
+        status, payload = _get_json(url, {"page": page})
+        if status == 400:
+            break  # the ranking ended
         if status != 200 or not isinstance(payload, dict):
-            break  # 400: the ranking ended
+            raise RankingUnavailable(f"{url}?page={page} answered {status}. Re-run later.")
         entries = payload.get("publications") or []
         if not entries:
             break
@@ -68,14 +94,17 @@ def walk_category(category_id: int, category: str, depth: int = RANKING_DEPTH) -
             domain = domain_of(entry)
             if isinstance(entry.get("id"), int) and isinstance(entry.get("name"), str) and domain:
                 language = entry.get("language")
+                label = entry.get("freeSubscriberCountOrderOfMagnitude")
                 rows.append(
                     {
+                        "category": category,
+                        "variant": variant,
+                        "rank": rank,
                         "publication_id": entry["id"],
                         "name": entry["name"],
                         "domain": domain,
-                        "category": category,
-                        "rank": rank,
                         "language": language if isinstance(language, str) else None,
+                        "subscriber_label": label if isinstance(label, str) else None,
                     }
                 )
             rank += 1
@@ -85,13 +114,72 @@ def walk_category(category_id: int, category: str, depth: int = RANKING_DEPTH) -
     return rows
 
 
-def walk_rankings(data: DataDir, depth: int = RANKING_DEPTH) -> int:
-    """Walk every leaderboard-enabled top-level category and write ``publications.jsonl``.
+def build_lists(rankings: list[dict[str, Any]], size: int = LIST_SIZE) -> list[dict[str, Any]]:
+    """One row per (list, category, rank) from the walked rankings (see the module docstring)."""
+    by_category: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for row in rankings:
+        by_category.setdefault(row["category"], {v: [] for v in VARIANTS})[row["variant"]].append(row)
 
-    A publication ranked in several categories gets one row per category.
+    out: list[dict[str, Any]] = []
+    for ranked in by_category.values():
+        paid = sorted(ranked["paid"], key=lambda r: r["rank"])
+        every = sorted(ranked["all"], key=lambda r: r["rank"])
+        out += [_list_row("bestsellers", rank, r) for rank, r in enumerate(paid[:size])]
+
+        pos_all = {r["publication_id"]: r["rank"] for r in every}
+        pos_paid = {r["publication_id"]: r["rank"] for r in paid}
+        universe: dict[int, dict[str, Any]] = {}
+        for r in every + paid:
+            universe.setdefault(r["publication_id"], r)
+        counted = [r for r in universe.values() if parse_count(r["subscriber_label"]) is not None]
+        counted.sort(
+            key=lambda r: (
+                -parse_count(r["subscriber_label"]),  # type: ignore[operator]
+                pos_all.get(r["publication_id"], 10**6),
+                pos_paid.get(r["publication_id"], 10**6),
+                r["publication_id"],
+            )
+        )
+        out += [_list_row("most_subscribed", rank, r) for rank, r in enumerate(counted[:size])]
+    return out
+
+
+def _list_row(name: str, rank: int, r: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "list": name,
+        "category": r["category"],
+        "rank": rank,
+        "publication_id": r["publication_id"],
+        "name": r["name"],
+        "domain": r["domain"],
+        "language": r["language"],
+        "subscriber_label": r["subscriber_label"],
+        "subscribers": parse_count(r["subscriber_label"]),
+    }
+
+
+def listed_publications(lists: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One row per publication on either list, with where it stands on each (``lists``)."""
+    out: dict[int, dict[str, Any]] = {}
+    for row in lists:
+        entry = out.setdefault(
+            row["publication_id"],
+            {k: row[k] for k in ("publication_id", "name", "domain", "language", "subscribers")} | {"lists": {}},
+        )
+        # A publication listed in several categories keeps its best rank on each list.
+        placed = entry["lists"].get(row["list"])
+        if placed is None or row["rank"] < placed["rank"]:
+            entry["lists"][row["list"]] = {"category": row["category"], "rank": row["rank"]}
+    return list(out.values())
+
+
+def walk_rankings(data: DataDir, depth: int = RANKING_DEPTH, size: int = LIST_SIZE) -> int:
+    """Walk both rankings of every leaderboard category, then build the lists.
+
+    Writes ``rankings.jsonl``, ``lists.jsonl`` and ``publications.jsonl``.
 
     Returns:
-        The number of rows written.
+        The number of listed publications.
     """
     status, categories = _get_json(CATEGORIES_URL)
     if status != 200 or not isinstance(categories, list):
@@ -103,18 +191,42 @@ def walk_rankings(data: DataDir, depth: int = RANKING_DEPTH) -> int:
             continue
         if not isinstance(category.get("id"), int) or not isinstance(category.get("name"), str):
             continue
-        walked = walk_category(category["id"], category["name"], depth)
-        log.info("%s: %d publications", category["name"], len(walked))
-        rows.extend(walked)
+        for variant in VARIANTS:
+            walked = walk_category(category["id"], category["name"], variant, depth)
+            log.info("%s /%s: %d publications", category["name"], variant, len(walked))
+            rows.extend(walked)
+    store.write(data.rankings_file, rows)
+    return write_lists(data, size)
 
-    store.write(data.publications_file, rows)
-    log.info("Wrote %d ranking rows (%d publications)", len(rows), len({r["publication_id"] for r in rows}))
-    return len(rows)
+
+def write_lists(data: DataDir, size: int = LIST_SIZE) -> int:
+    """Build the two lists from ``rankings.jsonl`` (no requests). Returns the number of listed publications."""
+    rankings = store.read(data.rankings_file)
+    if not rankings:
+        raise SystemExit(f"No {data.rankings_file}: run 'substack-pangram rankings' first.")
+    lists = build_lists(rankings, size)
+    publications = listed_publications(lists)
+    store.write(data.lists_file, lists)
+    store.write(data.publications_file, publications)
+    both = sum(1 for p in publications if len(p["lists"]) == 2)
+    sizes = {n: sum(1 for p in publications if n in p["lists"]) for n in LISTS}
+    log.info(
+        "Lists: %d bestsellers, %d most-subscribed, %d on both: %d publications",
+        sizes["bestsellers"],
+        sizes["most_subscribed"],
+        both,
+        len(publications),
+    )
+    return len(publications)
 
 
-def unique_publications(data: DataDir) -> list[dict[str, Any]]:
-    """One row per publication, keeping the first (category, rank) it was found at."""
-    unique: dict[int, dict[str, Any]] = {}
-    for row in store.read(data.publications_file):
-        unique.setdefault(row["publication_id"], row)
-    return list(unique.values())
+def listed(data: DataDir) -> list[dict[str, Any]]:
+    """The listed publications, one row each."""
+    return store.read(data.publications_file)
+
+
+def ranked_ids(data: DataDir) -> set[int]:
+    """Every publication found in any walked ranking: the part of Substack the random sample sets aside."""
+    return {r["publication_id"] for r in store.read(data.rankings_file)} | {
+        r["publication_id"] for r in store.read(data.publications_file)
+    }

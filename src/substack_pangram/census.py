@@ -1,4 +1,4 @@
-"""Step 2: list every post each ranked publication published in the period.
+"""Step 2: list every post each listed publication published in the period.
 
     GET https://<domain>/api/v1/archive?sort=new&limit=25[&cursor=<nextCursor>]
 
@@ -26,7 +26,7 @@ from substack_pangram.config import (
     Period,
     parse_date,
 )
-from substack_pangram.rankings import unique_publications
+from substack_pangram.rankings import listed
 
 log = logging.getLogger(__name__)
 
@@ -89,9 +89,9 @@ def census_row(publication: dict[str, Any], posts: list[dict[str, Any]], period:
 
 
 def run_census(data: DataDir, period: Period, limit: int | None = None) -> int:
-    """List every not-yet-listed ranked publication's archive. Returns how many were recorded."""
+    """Read the archive of every listed publication not yet in the census. Returns how many were recorded."""
     data.write_period(period)
-    publications = unique_publications(data)
+    publications = listed(data)
     if not publications:
         raise SystemExit(f"No {data.publications_file}: run 'substack-pangram rankings' first.")
     done = {row["publication_id"] for row in store.read(data.census_file)}
@@ -138,9 +138,9 @@ def eligible_posts(data: DataDir) -> list[tuple[int, dict[str, Any]]]:
 
 def summary(data: DataDir) -> dict[str, Any]:
     rows = store.read(data.census_file)
-    publications = unique_publications(data)
+    publications = listed(data)
     return {
-        "ranked_publications": len(publications),
+        "listed_publications": len(publications),
         "listed": len(rows),
         "not_reaching_period_start": sum(1 for r in rows if not r["reached_start"]),
         "eligible_posts": len(eligible_posts(data)),

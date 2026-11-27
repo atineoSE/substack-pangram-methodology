@@ -1,10 +1,10 @@
-"""Step 5: date the random frame's posts.
+"""Step 5: date the random posts.
 
     GET https://substack.com/api/v1/posts/by-id/<post_id>
 
 A random draw is an ID and nothing else, and the detector never says when a
-post was published. A random-frame post counts only once this lookup places it
-inside the period. Ranked-frame posts need no lookup: the census dated them.
+post was published. A random post counts only once this lookup places it inside
+the period. Listed posts need no lookup: the census dated them.
 Runs after ``scan``, over the posts the scan found to exist.
 """
 
@@ -41,7 +41,7 @@ def parse_post(post_id: int, http_status: int, payload: Any) -> dict[str, Any]:
 
 
 def pending(data: DataDir) -> list[int]:
-    """Random-frame posts that exist and have no settled date yet."""
+    """Random posts that exist and have no settled date yet."""
     dates = store.latest_by_post(store.read(data.dates_file))
     scans = store.latest_by_post(store.read(data.scans_file))
     return [

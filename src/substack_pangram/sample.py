@@ -1,12 +1,14 @@
-"""Step 3: choose the posts to scan, from two independent frames.
+"""Step 3: choose the posts to scan: the two lists' posts, and random posts.
 
-**Ranked frame.** From each ranked publication's eligible census posts, draw at
+**The lists.** From each listed publication's eligible census posts, draw at
 random either a share of them (``--share``, rounded up per publication) or at
 most a fixed number (``--per-publication``). A share gives every post about the
 same chance of being drawn, so per-post figures need no weights; a fixed
-number gives every publication about the same weight.
+number gives every publication about the same weight. A drawn post belongs to
+the frame of each list its publication is on (``bestsellers``,
+``most_subscribed`` or both).
 
-**Random frame.** Post IDs are dense integers assigned when a draft is created,
+**Random posts.** Post IDs are dense integers assigned when a draft is created,
 so a uniform draw from the ID range covering the period is a uniform draw over
 drafts started in it. Most IDs never became a public post, and some became
 posts published outside the period; ``date`` settles which is which. The range
@@ -15,11 +17,10 @@ period, its lower edge ``draft_lag`` IDs below the median ID published on the
 period's first day, so drafts started before the period but published in it are
 still in range.
 
-Both frames are merged on post ID, so a post drawn by both is scanned once. The
-random frame still draws from all of Substack; ``report`` then sets aside its
-posts from ranked publications by default. The worklist is shuffled, so any
-prefix of it is a uniform slice of the whole and a scan stopped early is still
-analysable.
+All frames are merged on post ID, so a post drawn twice is scanned once. The
+random frame draws from all of Substack; ``report`` then sets aside its posts
+from ranked publications by default. The worklist is shuffled, so any prefix of
+it is a uniform slice of the whole and a scan stopped early is still analysable.
 """
 
 import json
@@ -34,12 +35,12 @@ from typing import Any
 from substack_pangram import store
 from substack_pangram.census import eligible_posts
 from substack_pangram.config import DEFAULT_DRAFT_LAG_IDS, DataDir, Period, parse_date
-from substack_pangram.rankings import unique_publications
+from substack_pangram.rankings import LISTS, listed
 
 log = logging.getLogger(__name__)
 
 
-def draw_ranked(
+def draw_listed(
     eligible: list[tuple[int, dict[str, Any]]],
     rng: random.Random,
     *,
@@ -91,25 +92,24 @@ def build_worklist(
     if data.scans_file.exists() and data.scans_file.stat().st_size > 0:
         raise SystemExit(f"{data.scans_file} already has scans; re-drawing now would orphan them.")
     period = data.read_period()
-    publications = {p["publication_id"]: p for p in unique_publications(data)}
+    publications = {p["publication_id"]: p for p in listed(data)}
     eligible = eligible_posts(data)
     rng = random.Random(seed)
 
     entries: dict[int, dict[str, Any]] = {}
-    for publication_id, post in draw_ranked(eligible, rng, share=share, per_publication=per_publication):
+    for publication_id, post in draw_listed(eligible, rng, share=share, per_publication=per_publication):
         publication = publications[publication_id]
         entries[post["id"]] = {
             "post_id": post["id"],
-            "frames": ["ranked"],
+            "frames": [name for name in LISTS if name in publication["lists"]],
             "publication_id": publication_id,
             "domain": publication["domain"],
-            "category": publication["category"],
-            "rank": publication["rank"],
             "language": publication["language"],
+            "lists": publication["lists"],
             "post_date": post["post_date"],
             "wordcount": post["wordcount"],
         }
-    ranked = len(entries)
+    drawn = len(entries)
 
     lo, hi = band if band is not None else estimate_band(eligible, period, draft_lag)
     for post_id in rng.sample(range(lo, hi + 1), k=min(random_ids, hi - lo + 1)):
@@ -131,16 +131,15 @@ def build_worklist(
                 "random_ids": random_ids,
                 "band": [lo, hi],
                 "eligible_posts": len(eligible),
-                "ranked_drawn": ranked,
+                "listed_drawn": drawn,
             },
             indent=2,
         )
         + "\n"
     )
     log.info(
-        "Ranked frame: %d of %d eligible posts from %d publications. Random frame: %d IDs from [%d, %d]. "
-        "Worklist: %d posts.",
-        ranked,
+        "Lists: %d of %d eligible posts from %d publications. Random: %d IDs from [%d, %d]. Worklist: %d posts.",
+        drawn,
         len(eligible),
         len({pid for pid, _ in eligible}),
         random_ids,
